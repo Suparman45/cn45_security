@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# CN45 root helper. Installed root-owned in /usr/lib/cn45, called through pkexec.
+
+export PATH=/usr/bin:/usr/sbin LC_ALL=C.UTF-8
+umask 022
+# do not die mid-transaction if the panel/shell closes the pipe
+trap '' PIPE HUP
+
+info() { echo "[INFO] $*"; }
+ok()   { echo "[OK]   $*"; }
+warn() { echo "[WARN] $*"; }
+die()  { echo "[ERROR] $*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+need() { for c in "$@"; do have "$c" || die "$c is not installed (use Install Tools)"; done; }
+ver_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; }
+
+[[ $EUID -eq 0 ]] || die "must be run through pkexec"
+[[ $# -eq 1 ]] || die "exactly one action is required"
+echo __CN45_AUTH__ # tells the panel to reopen
+
+AIDE_CONF=/etc/aide.conf
+AIDE_DIR=/var/lib/aide
+AIDE_DB=$AIDE_DIR/aide.db.gz
+AIDE_NEW=$AIDE_DIR/aide.db.new.gz
+
+pacman_free() {
+    pgrep -x 'pacman|pamac|paru|yay' >/dev/null && die "a package manager is still running"
+    [[ -e /var/lib/pacman/db.lck ]] && die "db.lck exists, run Fix DB Lock"
+}
+
+install_tools() {
+    pacman_free
+    local avail=() p
+    for p in ufw apparmor audit fail2ban lynis rkhunter chkrootkit clamav aide bubblewrap; do
+        if pacman -Si "$p" &>/dev/null; then avail+=("$p")
+        else warn "$p is not in the repos; install it manually from the AUR (without root)"; fi
+    done
+    pacman -S --needed --noconfirm "${avail[@]}" || die "installation failed"
+    ok "Tools installed"
+}
+
+fix_lock() {
+    pgrep -x 'pacman|pamac|paru|yay' >/dev/null && die "a package manager is still running; lock not removed"
+    if [[ -e /var/lib/pacman/db.lck ]]; then rm -f /var/lib/pacman/db.lck && ok "Lock removed"
+    else ok "No lock found"; fi
+}
+
+optimize() {
+    pacman_free
+    info "Removing package cache older than 30 days"
+    find /var/cache/pacman/pkg -type f -mtime +30 -delete
+    info "Removing orphan packages"
+    local orphans
+    mapfile -t orphans < <(pacman -Qtdq)
+    if (( ${#orphans[@]} )); then pacman -Rns --noconfirm "${orphans[@]}" || die "failed to remove orphans"
+    else ok "No orphans found"; fi
+    info "Cleaning journal"
+    journalctl --vacuum-size=200M --vacuum-time=7d
+    info "Verifying packages"
+    pacman -Qkq || warn "some package files are missing (see above)"
+    ok "Optimization completed"
+}
+
+secure() {
+    need ufw systemctl sysctl
+    local s
+    for s in apparmor auditd fail2ban; do
+        systemctl enable --now "$s" || warn "failed to enable $s"
+    done
+
+    info "Kernel hardening"
+    cat > /etc/sysctl.d/99-cn45.conf <<CONF
+kernel.kptr_restrict=2
+kernel.dmesg_restrict=1
+kernel.randomize_va_space=2
+kernel.sysrq=0
+kernel.yama.ptrace_scope=2
+net.ipv4.tcp_syncookies=1
+net.ipv4.conf.all.accept_redirects=0
+net.ipv4.conf.all.accept_source_route=0
+net.ipv4.conf.all.rp_filter=1
+fs.protected_hardlinks=1
+fs.protected_symlinks=1
+CONF
+    sysctl --system >/dev/null || warn "some sysctl settings failed"
+
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        info "Hardening SSH"
+        cp -n /etc/ssh/sshd_config /etc/ssh/sshd_config.cn45.bak
+        mkdir -p /etc/ssh/sshd_config.d
+        printf 'PermitRootLogin no\nMaxAuthTries 3\n' > /etc/ssh/sshd_config.d/00-cn45.conf
+        # only reload if already active; sshd is never started
+        if sshd -t; then systemctl try-reload-or-restart sshd
+        else rm -f /etc/ssh/sshd_config.d/00-cn45.conf; warn "invalid sshd config, reverted"; fi
+    fi
+
+    info "Firewall (reset, old rules are backed up by ufw)"
+    ufw --force reset
+    ufw default deny incoming
+    ufw default allow outgoing
+    if [[ $1 == gaming ]]; then
+        ufw allow 27015:27030/udp
+        ufw allow 27036/udp
+    fi
+    ufw --force enable || die "failed to enable ufw"
+    systemctl enable ufw
+
+    if have augenrules; then
+        info "Audit rules (immutable until reboot)"
+        mkdir -p /etc/audit/rules.d
+        cat > /etc/audit/rules.d/cn45.rules <<CONF
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-a always,exit -F arch=b64 -S execve -F euid=0 -k root_exec
+-e 2
+CONF
+        augenrules --load || warn "rules are locked, applied after reboot"
+    fi
+    ok "Hardening completed. A reboot is recommended."
+}
+
+aide_preflight() {
+    need aide
+    [[ -f $AIDE_CONF ]] || { warn "$AIDE_CONF not found"; return 1; }
+    local v
+    v=$(aide --version 2>&1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)
+    ver_ge "$v" 0.19.2 || warn "AIDE $v lacks the 0.19.2 security fixes, please update"
+    # AIDE opens database_in while parsing, so replace the DB lines in a private
+    # copy of the config instead of overriding them with --after
+    AIDE_TMP=$(mktemp) || return 1
+    trap 'rm -f "$AIDE_TMP"' EXIT
+    sed -E '/^[[:space:]]*database_(in|out)[[:space:]]*=/d' "$AIDE_CONF" > "$AIDE_TMP"
+    printf '\ndatabase_in=file:%s\ndatabase_out=file:%s\n' "$AIDE_DB" "$AIDE_NEW" >> "$AIDE_TMP"
+    # catches removed options such as 'database=' (use 'database_in=')
+    aide --config="$AIDE_TMP" --config-check || { warn "invalid AIDE config"; return 1; }
+    install -d -m 700 "$AIDE_DIR" /var/log/aide
+}
+
+# run AIDE with several workers and report that it is still alive
+aide_exec() {
+    info "AIDE $1 is running, this can take a long time"
+    nice -n 10 aide --config="$AIDE_TMP" --workers=50% "$1" &
+    local pid=$! t=0
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 5
+        (( t += 5 ))
+        (( t % 30 == 0 )) && info "AIDE still running (${t}s)"
+    done
+    wait "$pid" # returns AIDE's exit code
+}
+
+aide_init() {
+    info "Creating AIDE database (only trustworthy on a clean system)"
+    rm -f "$AIDE_NEW"
+    aide_exec --init \
+        || { warn "AIDE init failed (exit $?)"; return 1; }
+    [[ -s $AIDE_NEW ]] || { warn "AIDE did not write $AIDE_NEW"; return 1; }
+    if [[ -f $AIDE_DB ]]; then cp -p "$AIDE_DB" "$AIDE_DB.bak" || return 1; fi
+    mv "$AIDE_NEW" "$AIDE_DB" || return 1
+    info "Keep this checksum (and ideally a DB copy) offline:"
+    sha256sum "$AIDE_DB"
+}
+
+aide_run() {
+    aide_preflight || return 1
+    if [[ ! -f $AIDE_DB ]]; then
+        aide_init || return 1
+        ok "AIDE baseline created; changes are reported from the next check"
+        return 0
+    fi
+    aide_exec --check
+    local rc=$?
+    # 1=new, 2=removed, 4=changed (summed); anything above 7 is an error
+    case $rc in
+        0)     ok "AIDE: no differences" ;;
+        [1-7]) warn "AIDE found differences (code $rc), review the report" ;;
+        *)     warn "AIDE failed with error code $rc"; return 1 ;;
+    esac
+}
+
+# run only after reviewing the report; the old database is kept as .bak
+aide_update() {
+    aide_preflight && aide_init || die "AIDE baseline not updated"
+    ok "AIDE baseline updated"
+}
+
+clam_check_version() {
+    local v
+    v=$(clamscan --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+    if [[ $v == 1.4.* ]]; then
+        ver_ge "$v" 1.4.7 || warn "ClamAV $v has known vulnerabilities, update to 1.4.7+"
+    else
+        ver_ge "$v" 1.5.5 || warn "ClamAV $v has known vulnerabilities, update to 1.5.5+"
+    fi
+}
+
+clam_update() {
+    # the service already updates signatures; a second freshclam would conflict
+    if systemctl is-active --quiet clamav-freshclam.service; then
+        info "clamav-freshclam service is active, skipping manual update"
+    else
+        freshclam || warn "freshclam failed"
+    fi
+}
+
+scan() {
+    need rkhunter freshclam clamscan
+    local q=/var/lib/cn45/quarantine logdir=/var/log/cn45
+
+    echo "[*] Updating and running rkhunter..."
+    rkhunter --update --nocolors || warn "rkhunter update failed"
+    rkhunter --check --sk --rwo --nocolors || warn "rkhunter reported findings"
+
+    echo "[*] Checking ClamAV version and updating signatures..."
+    clam_check_version
+    clam_update
+
+    install -d -m 700 "$logdir"
+    local args=(--recursive --fail-if-cvd-older-than=7 --log="$logdir/clamscan.log")
+
+    if [[ $1 == full ]]; then
+        install -d -m 700 /var/lib/cn45 "$q"
+        args+=(--move="$q")
+    fi
+
+    # Show live progress if running in an interactive terminal; otherwise print scanned files
+    if [[ -t 1 ]]; then
+        echo "[*] Scanning /home with ClamAV (loading database into memory first, please wait)..."
+        args+=(--infected)
+    else
+        echo "[*] Scanning /home with ClamAV (verbose mode)..."
+    fi
+
+    # Use clamdscan if the clamd daemon is running for much faster scans; fallback to clamscan
+    if command -v clamdscan >/dev/null 2>&1 && systemctl is-active --quiet clamav-daemon 2>/dev/null; then
+        echo "[*] Using clamd daemon for faster scanning..."
+        local dargs=(--multiscan --fdpass --infected --log="$logdir/clamscan.log")
+        [[ $1 == full ]] && dargs+=(--move="$q")
+        clamdscan "${dargs[@]}" /home
+    else
+        clamscan "${args[@]}" /home
+    fi
+
+    local rc=$?
+    case $rc in
+        0) ok "ClamAV found nothing (files over the size limits are not fully scanned)" ;;
+        1) warn "ClamAV found infected files, see $logdir/clamscan.log" ;;
+        *) warn "ClamAV error (code $rc): check the messages above and the signature age" ;;
+    esac
+}
+
+case $1 in
+    secure-gaming) secure gaming ;;
+    secure-ultra)  secure ultra ;;
+    scan-quick)    scan quick ;;
+    scan-full)     aide_run || warn "AIDE step failed, continuing"
+                   scan full
+                   journalctl -p 3 -b --no-pager | grep -i failed
+                   ok "Full scan finished, review any warnings above" ;;
+    scan-aide)     aide_run || die "AIDE check failed" ;;
+    aide-update)   aide_update ;;
+    audit)         need lynis; lynis audit system --no-colors || warn "lynis finished with warnings" ;;
+    optimize)      optimize ;;
+    fix-lock)      fix_lock ;;
+    install)       install_tools ;;
+    *)             die "unknown action: $1" ;;
+esac
+exit 0

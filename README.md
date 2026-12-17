@@ -5,10 +5,12 @@ Needs Noctalia >= 5.4.0 (plugin API 43).
 ## Install
 1. Extract, then as a normal user:
 
-       cd cn45-security
-       bash install.sh
+       git clone https://github.com/Suparman45/cn45_security.git
+       cd cn45_security
+       chmod +x ./install.sh
+       ./install.sh
 
-2. Enable the Noctalia polkit agent in `~/.config/noctalia/config.toml`
+3. Enable the Noctalia polkit agent in `~/.config/noctalia/config.toml`
    (if `[shell]` already exists, just add the line):
 
        [shell]
@@ -17,12 +19,12 @@ Needs Noctalia >= 5.4.0 (plugin API 43).
    Remove other agents (hyprpolkitagent, polkit-gnome, polkit-kde) from autostart,
    then restart Noctalia or log out and back in.
 
-3. Enable the plugin (or use Settings > Plugins). When upgrading, disable then
+4. Enable the plugin (or use Settings > Plugins). When upgrading, disable then
    enable it again, because the manifest changed:
 
        noctalia msg plugins enable suparman45/cn45-security
 
-4. Add the "CN45 Security" widget to the bar through the Add widget picker.
+5. Add the "CN45 Security" widget to the bar through the Add widget picker.
 
 ## Open / close
 The panel takes keyboard focus as soon as it opens. Close it with any of:

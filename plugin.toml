@@ -1,0 +1,26 @@
+id          = "suparman45/cn45-security"
+name        = "CN45 Security"
+version     = "1.1.0"
+plugin_api  = 43
+author      = "suparman45"
+icon        = "shield-lock"
+description = "Arch/CachyOS hardening, scanning and maintenance from a Noctalia panel (pkexec)."
+tags        = ["security"]
+dependencies = ["polkit", "ufw", "apparmor", "audit", "fail2ban", "lynis", "rkhunter", "clamav", "aide"]
+
+[[widget]]
+id    = "button"
+entry = "widget.luau"
+
+[[panel]]
+id        = "panel"
+entry     = "panel.luau"
+width     = 560
+height    = 640
+placement = "floating"
+position  = "top_right"
+# below the polkit prompt, which Noctalia draws on the overlay layer
+layer     = "top"
+# focus on open, so Esc closes it straight away
+keyboard_focus = "exclusive"
+dismiss_on_outside_click = true
